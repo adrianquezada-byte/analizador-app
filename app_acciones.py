@@ -914,6 +914,162 @@ def seccion_eventos(ticker, nombre, tiingo_key, openrouter_key, finnhub_key, mod
     st.caption("Son escenarios orientativos basados en el pasado y en titulares, no una predicción.")
 
 
+# ---------- Soportes, resistencias y zonas de compra / venta ----------
+COLOR_NIVEL = {"Soporte": "#2a78d6", "Resistencia": "#eb6834"}  # distinguibles con daltonismo
+
+
+def calcular_niveles(hist: pd.DataFrame, precio=None, ventana: int = 5, maximo: int = 3):
+    """Soportes y resistencias del último año: agrupa los máximos y mínimos locales que quedan a menos de un ATR
+    (movimiento diario medio). Cuantas más veces giró el precio en una zona, más fuerte se considera."""
+    d = hist.sort_values("date").tail(252).reset_index(drop=True)
+    pre = "adj" if {"adjHigh", "adjLow", "adjClose"} <= set(d.columns) else ""
+    alto, bajo, cierre = (d[f"adj{c}"] if pre else d[c.lower()] for c in ("High", "Low", "Close"))
+    if len(d) < 30:
+        return None
+    previo = cierre.shift(1)
+    rango = pd.concat([alto - bajo, (alto - previo).abs(), (bajo - previo).abs()], axis=1).max(axis=1)
+    atr = float(rango.tail(14).mean())
+    precio = float(precio or cierre.iloc[-1])
+    if not atr > 0:
+        return None
+
+    n = 2 * ventana + 1
+    giros = []
+    for serie, es_giro in ((alto, alto == alto.rolling(n, center=True).max()), (bajo, bajo == bajo.rolling(n, center=True).min())):
+        ultimo = -n
+        for i in serie.index[es_giro]:
+            if i - ultimo > ventana:  # varios días iguales seguidos cuentan como un solo giro
+                giros.append((float(serie[i]), i))
+                ultimo = i
+    # Los extremos del año también son referencia aunque estén en los primeros o últimos días
+    for valor, i in ((float(alto.max()), alto.idxmax()), (float(bajo.min()), bajo.idxmin())):
+        if all(abs(valor - v) > 1e-9 for v, _ in giros):
+            giros.append((valor, i))
+
+    grupos = []
+    for valor, i in sorted(giros):
+        if grupos and valor - grupos[-1][0][0] <= atr:
+            grupos[-1].append((valor, i))
+        else:
+            grupos.append([(valor, i)])
+    niveles = [{"precio": sum(v for v, _ in g) / len(g), "toques": len(g), "ultimo": d["date"][max(i for _, i in g)],
+                "fuerza": "Alta" if len(g) >= 4 else "Media" if len(g) >= 2 else "Baja"} for g in grupos]
+    return {"precio": precio, "atr": atr,
+            "soportes": sorted((x for x in niveles if x["precio"] < precio), key=lambda x: -x["precio"])[:maximo],
+            "resistencias": sorted((x for x in niveles if x["precio"] >= precio), key=lambda x: x["precio"])[:maximo]}
+
+
+def evaluar_zona(nv: dict, alcista):
+    """Señal mecánica según la cercanía al soporte o a la resistencia. `alcista`: True, False o None (sin datos)."""
+    precio, atr = nv["precio"], nv["atr"]
+    s1 = nv["soportes"][0]["precio"] if nv["soportes"] else None
+    r1 = nv["resistencias"][0]["precio"] if nv["resistencias"] else None
+    stop = s1 - atr if s1 is not None else None
+    ratio = (r1 - precio) / (precio - stop) if s1 is not None and r1 is not None else None
+    cerca_s = s1 is not None and precio - s1 <= atr
+    cerca_r = r1 is not None and r1 - precio <= atr
+    if s1 is None:
+        tipo, motivo = "esperar", "El precio está en mínimos del último año y no hay un soporte conocido por debajo."
+    elif r1 is None:
+        tipo, motivo = "vigilar", "El precio está en máximos del último año: no hay resistencia conocida por encima ni un objetivo claro."
+    elif cerca_s and cerca_r:
+        tipo, motivo = "esperar", "El soporte y la resistencia están muy juntos: hay poco recorrido en ambos sentidos."
+    elif cerca_r:
+        tipo, motivo = "venta", "El precio está cerca de la resistencia, donde otras veces se ha frenado."
+    elif cerca_s and ratio < 1.5:
+        tipo, motivo = "esperar", "El precio está cerca del soporte, pero la posible ganancia no compensa el riesgo."
+    elif cerca_s and alcista is False:
+        tipo, motivo = "cautela", "El precio está cerca del soporte, pero la tendencia es bajista y el soporte puede romperse."
+    elif cerca_s:
+        tipo, motivo = "compra", "El precio está cerca del soporte, donde otras veces ha rebotado, y hay recorrido hasta la resistencia."
+    else:
+        tipo, motivo = "esperar", "El precio está a medio camino entre el soporte y la resistencia."
+    return {"tipo": tipo, "motivo": motivo, "s1": s1, "r1": r1, "stop": stop, "ratio": ratio}
+
+
+TITULO_ZONA = {
+    "compra": "🛒 Zona de posible compra",
+    "cautela": "⚠️ Posible compra, solo con cautela",
+    "venta": "💰 Zona de posible venta o toma de beneficios",
+    "vigilar": "👀 Vigilar",
+    "esperar": "⏳ Esperar",
+}
+
+
+def grafico_niveles(hist: pd.DataFrame, nv: dict):
+    col = "adjClose" if "adjClose" in hist.columns else "close"
+    d = hist.sort_values("date").tail(126)
+    x0, x1 = d["date"].iloc[0], d["date"].iloc[-1]
+    fig = go.Figure(go.Scatter(x=d["date"], y=d[col], name="Precio", line=dict(color="#8a8f98", width=2),
+                               hovertemplate="$%{y:,.2f}"))
+    for tipo, lista, trazo in (("Soporte", nv["soportes"], "solid"), ("Resistencia", nv["resistencias"], "dash")):
+        for i, x in enumerate(lista, 1):
+            fig.add_trace(go.Scatter(
+                x=[x0, x1], y=[x["precio"]] * 2, mode="lines", name=tipo, legendgroup=tipo, showlegend=i == 1,
+                line=dict(color=COLOR_NIVEL[tipo], width=2, dash=trazo), hoverinfo="skip"))
+            fig.add_annotation(x=1, xref="paper", y=x["precio"], text=f"{tipo[0]}{i}  ${x['precio']:,.2f}",
+                               showarrow=False, xanchor="left", xshift=6)
+    fig.update_layout(height=400, margin=dict(l=10, r=95, t=10, b=10), hovermode="x unified",
+                      legend=dict(orientation="h", y=1.08), yaxis=dict(tickprefix="$"))
+    return fig
+
+
+def seccion_niveles(hist: pd.DataFrame, precio) -> None:
+    st.subheader("🎯 Soportes, resistencias y zonas de compra o venta")
+    nv = calcular_niveles(hist, precio)
+    if not nv:
+        st.info("No hay historial suficiente (mínimo 30 sesiones) para calcular soportes y resistencias.")
+        return
+    cierres = serie_cierres(hist).sort_index()
+    media = next((float(cierres.tail(n).mean()) for n in (200, 50) if len(cierres) >= n), None)
+    alcista = None if media is None else nv["precio"] > media
+    z = evaluar_zona(nv, alcista)
+    atr, s1, r1 = nv["atr"], z["s1"], z["r1"]
+
+    caja = {"compra": st.success, "venta": st.warning, "cautela": st.warning}.get(z["tipo"], st.info)
+    tendencia = "" if alcista is None else f" Tendencia de fondo: {'alcista' if alcista else 'bajista'}."
+    caja(md(f"**{TITULO_ZONA[z['tipo']]}** · Precio: {fmt_money(nv['precio'])}. {z['motivo']}{tendencia}"))
+
+    st.plotly_chart(grafico_niveles(hist, nv), key="grafico_niveles")
+
+    filas = [{"Nivel": f"{letra}{i} · {nombre}", "Precio": fmt_money(x["precio"]),
+              "Distancia": f"{(x['precio'] / nv['precio'] - 1) * 100:+.2f}%", "Giros": x["toques"], "Fuerza": x["fuerza"],
+              "Último giro": f"{x['ultimo']:%d/%m/%Y}"}
+             for letra, nombre, lista in (("R", "Resistencia", nv["resistencias"]), ("S", "Soporte", nv["soportes"]))
+             for i, x in enumerate(lista, 1)]
+    st.dataframe(pd.DataFrame(sorted(filas, key=lambda f: -float(f["Precio"].strip("$").replace(",", "")))), hide_index=True)
+
+    st.markdown("**Plan orientativo según los niveles**")
+    plan = []
+    if s1 is not None:
+        plan.append(f"🛒 **Posible compra:** si el precio se acerca a {fmt_money(s1)} (hasta {fmt_money(s1 + atr / 2)}) y rebota.")
+        plan.append(f"🛑 **Límite de pérdida (stop):** {fmt_money(z['stop'])}. Por debajo, el soporte se daría por roto"
+                    + (f" y el siguiente está en {fmt_money(nv['soportes'][1]['precio'])}." if len(nv["soportes"]) > 1 else "."))
+    if r1 is not None:
+        plan.append(f"💰 **Posible venta:** si el precio llega a la zona de {fmt_money(max(r1 - atr / 2, nv['precio']))} a {fmt_money(r1)} y se frena.")
+        plan.append(f"🚀 **Ruptura:** un cierre por encima de {fmt_money(r1 + atr / 2)} anularía la señal de venta"
+                    + (f"; la siguiente resistencia está en {fmt_money(nv['resistencias'][1]['precio'])}." if len(nv["resistencias"]) > 1 else "."))
+    if z["ratio"] is not None:
+        plan.append(f"⚖️ **Comprando al precio actual:** por cada $1 de riesgo hasta el stop habría ${z['ratio']:.2f} "
+                    "de posible ganancia hasta la resistencia (se suele buscar al menos $1.50).")
+    st.markdown(md("\n".join(f"- {x}" for x in plan)))
+
+    datos = calendario_economico()
+    altos = [e for e in filtrar_eventos(datos or [], dt.datetime.now(NY).date()) if e["destacado"]]
+    if altos:
+        st.caption("⚡ Eventos que pueden romper estos niveles esta semana: "
+                   + ", ".join(dict.fromkeys(f"{e['nombre']} ({fecha_corta(e['fecha'])})" for e in altos)) + ".")
+    with st.expander("¿Cómo se calculan los niveles y las señales?"):
+        st.markdown(md(
+            "- **Niveles:** precios del último año donde la acción giró al alza o a la baja. Los giros cercanos se unen en un solo nivel.\n"
+            "- **Fuerza:** alta con 4 giros o más, media con 2 o 3 y baja con 1.\n"
+            f"- **Cerca de un nivel:** a menos de un movimiento diario medio (ATR de 14 sesiones: {fmt_money(atr)}).\n"
+            "- **Stop:** el soporte menos un ATR.\n"
+            "- **Tendencia:** precio frente a su media de 200 sesiones (o de 50 si hay poco historial).\n\n"
+            "Son reglas automáticas e iguales para todos: no tienen en cuenta tu situación, los resultados de la empresa ni las noticias."))
+    st.caption("Señales técnicas orientativas, no una recomendación personalizada de inversión. Los soportes y resistencias pueden fallar.")
+
+
 # ---------- Medias móviles ----------
 VENTANAS = [20, 50, 100, 200]
 COLORES = {"Precio": "#9aa0a6", "MA 20": "#f4b400", "MA 50": "#34a853", "MA 100": "#4285f4", "MA 200": "#ea4335"}
@@ -1092,6 +1248,11 @@ if analizar:
             seccion_apertura(ticker, tiingo_key, finnhub_key, hist, px)
         except Exception as e:
             st.warning(f"No se pudo calcular la sección de apertura: {describir_error(e)}.")
+        st.divider()
+        try:
+            seccion_niveles(hist, precio)
+        except Exception as e:
+            st.warning(f"No se pudieron calcular los soportes y resistencias: {describir_error(e)}.")
         st.divider()
         seccion_medias(hist, precio)
         with hueco_eventos:
