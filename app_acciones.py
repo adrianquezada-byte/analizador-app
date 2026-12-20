@@ -3,6 +3,8 @@ import json
 import re
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as TiempoAgotado
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
@@ -210,17 +212,28 @@ class ErrorIA(Exception):
     """Error con un mensaje redactado por la app, seguro para mostrar."""
 
 
-LIMITE_IA = 60  # segundos como máximo por consulta
+LIMITE_IA = 60  # segundos como máximo por consulta, incluido el reintento con el modelo gratuito
+AVISO_LENTO = "El modelo tardó demasiado en responder; prueba más tarde o cambia de modelo."
 
 
 def consultar_ia(api_key: str, prompt: str, modelo: str) -> str:
+    """Consulta a la IA con un límite estricto: el `timeout` de requests solo mide el silencio entre datos
+    y OpenRouter puede enviar señales de espera mientras el modelo trabaja."""
+    ejecutor = ThreadPoolExecutor(max_workers=1)
+    try:
+        return ejecutor.submit(_consultar_ia, api_key, prompt, modelo, time.monotonic() + LIMITE_IA).result(timeout=LIMITE_IA)
+    except TiempoAgotado:
+        raise ErrorIA(AVISO_LENTO) from None
+    finally:
+        ejecutor.shutdown(wait=False)
+
+
+def _consultar_ia(api_key: str, prompt: str, modelo: str, fin: float) -> str:
     def llamar(m: str):
-        # `timeout` solo mide el silencio entre datos y OpenRouter envía espacios mientras el modelo
-        # trabaja, así que el tiempo total se controla leyendo la respuesta por partes.
-        fin = time.monotonic() + LIMITE_IA
         with requests.post(
             OPENROUTER,
-            headers={"Authorization": f"Bearer {api_key}"},
+            # Sin compresión, las señales de espera llegan como datos y el bucle puede cortar la conexión
+            headers={"Authorization": f"Bearer {api_key}", "Accept-Encoding": "identity"},
             json={"model": m, "messages": [{"role": "user", "content": prompt}]},
             timeout=(10, 30),
             stream=True,
@@ -229,7 +242,7 @@ def consultar_ia(api_key: str, prompt: str, modelo: str) -> str:
             for parte in r.iter_content(chunk_size=None):
                 partes.append(parte)
                 if time.monotonic() > fin:
-                    raise ErrorIA("El modelo tardó demasiado en responder; prueba más tarde o cambia de modelo.")
+                    raise ErrorIA(AVISO_LENTO)
             return r.status_code, b"".join(partes), r
 
     codigo, cuerpo, r = llamar(modelo)
@@ -735,7 +748,7 @@ REGLAS_IA = (
 
 
 @st.cache_data(ttl=3 * 3600, show_spinner=False)
-def analisis_ia(_api_key: str, prompt: str, modelo: str) -> str:
+def analisis_compartido(_api_key: str, prompt: str, modelo: str) -> str:
     """Se comparte entre visitantes: el mismo análisis se paga una sola vez cada 3 horas."""
     return consultar_ia(_api_key, prompt, modelo)
 
@@ -750,7 +763,7 @@ def mostrar_analisis_ia(api_key: str, prompt: str, modelo: str, aviso: str) -> N
     if clave not in fallos:
         try:
             with st.spinner(aviso):
-                st.markdown(md(analisis_ia(api_key, prompt, modelo)))
+                st.markdown(md(analisis_compartido(api_key, prompt, modelo)))
             return
         except ErrorIA as e:
             fallos[clave] = str(e)
