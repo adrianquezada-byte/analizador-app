@@ -1164,6 +1164,130 @@ def seccion_intradia(ticker: str, tiingo_key: str, hist: pd.DataFrame, precio) -
                "Datos del mercado IEX, que es solo una parte del volumen total. Orientativo, no es una recomendación personalizada.")
 
 
+# ---------- Conclusión: ¿comprar o vender? ----------
+COLOR_DECISION = {"Comprar con confirmación": "green", "Esperar / Comprar con confirmación": "green", "Esperar": "orange",
+                  "Mantener / Vigilar": "blue", "Tomar beneficios / No entrar ahora": "red"}
+
+
+def leer_sentimiento(resumen: str):
+    """Extrae positivo, neutral o negativo de la línea de sentimiento del resumen de noticias; None si no es claro."""
+    for linea in reversed(resumen.lower().splitlines()):
+        if "sentimiento" in linea:
+            hallados = {n for n, patron in (("positivo", "positiv"), ("neutral", "neutral|mixto"), ("negativo", "negativ"))
+                        if re.search(patron, linea)}
+            return hallados.pop() if len(hallados) == 1 else None
+    return None
+
+
+def decidir(zona: str, reciente: str, dias_resultados=None, sentimiento=None) -> str:
+    """Decisión por reglas fijas. `reciente`: favorable, mixta o bajista."""
+    if zona == "venta":
+        return "Tomar beneficios / No entrar ahora"
+    if zona == "vigilar":
+        return "Mantener / Vigilar"
+    nivel = 0  # 0 = esperar, 1 = esperar o comprar con confirmación, 2 = comprar con confirmación
+    if zona == "compra":
+        nivel = 1 if reciente == "bajista" else 2
+    elif zona == "esperar" and reciente == "favorable":
+        nivel = 1
+    if sentimiento == "negativo":
+        nivel -= 1
+    if dias_resultados is not None and 0 <= dias_resultados <= 7:
+        nivel = min(nivel, 1)
+    return ("Esperar", "Esperar / Comprar con confirmación", "Comprar con confirmación")[max(nivel, 0)]
+
+
+def seccion_conclusion(hueco, ticker, nombre, hist, precio, finnhub_key, sentimiento=None, definitiva=False) -> None:
+    """Se dibuja dos veces: al momento con los datos técnicos y de nuevo cuando llega el resumen de noticias."""
+    with hueco.container():
+        st.divider()
+        st.subheader("🧭 Conclusión: ¿comprar o vender?")
+        nv = calcular_niveles(hist, precio)
+        if not nv:
+            st.info("No hay historial suficiente para dar una conclusión.")
+            return
+        ahora = dt.datetime.now(NY)
+        hoy, px, atr = ahora.date(), nv["precio"], nv["atr"]
+        c = serie_cierres(hist).sort_index()
+        ma50, ma200 = (float(c.tail(n).mean()) if len(c) >= n else None for n in (50, 200))
+        cambio = (px / float(c.iloc[-21]) - 1) * 100
+        sobre_media = px > (ma50 or float(c.tail(20).mean()))
+        reciente = "favorable" if sobre_media and cambio > 0 else "bajista" if not sobre_media and cambio < 0 else "mixta"
+        media_fondo = ma200 or ma50
+        z = evaluar_zona(nv, None if media_fondo is None else px > media_fondo)
+
+        prox = None
+        if finnhub_key:
+            try:
+                prox, _ = resumir_resultados(calendario_resultados(ticker, finnhub_key), hoy)
+            except Exception:
+                pass
+        dias = (dt.date.fromisoformat(prox["date"]) - hoy).days if prox else None
+        decision = decidir(z["tipo"], reciente, dias, sentimiento)
+
+        situacion = {"compra": "cerca del soporte", "cautela": "cerca del soporte con tendencia de fondo bajista",
+                     "venta": "cerca de la resistencia", "vigilar": "en máximos del último año"}.get(z["tipo"], "sin un punto de entrada claro")
+        motivos = [f"Tendencia reciente {reciente} ({cambio:+.1f}% en 20 sesiones)", situacion]
+        if sentimiento:
+            motivos.append({"positivo": "noticias positivas", "negativo": "noticias negativas", "neutral": "noticias neutrales"}[sentimiento])
+        if dias is not None and dias <= 7:
+            motivos.append(f"resultados el {dt.date.fromisoformat(prox['date']):%d/%m}")
+        altos = [e for e in filtrar_eventos(calendario_economico() or [], hoy) if e["destacado"]]
+        if altos:
+            motivos.append("datos clave de EE. UU. esta semana")
+        motivo = "; ".join(motivos) + "."
+
+        s1, r1 = z["s1"], z["r1"]
+        ruptura = fmt_money(r1 + atr / 2) if r1 is not None else None
+        rebote = f"un rebote en la zona de {fmt_money(s1)}" if s1 is not None else "que el precio deje de caer y forme un soporte"
+        if decision == "Comprar con confirmación":
+            texto = (f"El precio está en una zona de posible compra, pero conviene esperar a ver {rebote} antes de entrar. "
+                     f"Si cae por debajo de {fmt_money(z['stop'])}, la idea deja de ser válida.")
+        elif decision == "Esperar / Comprar con confirmación":
+            texto = "No conviene comprar por impulso al precio actual. Mejor esperar " + (
+                f"una ruptura confirmada, con un cierre por encima de {ruptura}, o " if ruptura else "") + f"{rebote}."
+        elif decision == "Tomar beneficios / No entrar ahora":
+            texto = (f"Si ya la tienes, es una zona para valorar vender una parte. Si no la tienes, no es buen punto de entrada: "
+                     f"mejor esperar un cierre por encima de {ruptura} o una corrección.")
+        elif decision == "Mantener / Vigilar":
+            texto = "Está en máximos y sin resistencia conocida. Si ya la tienes, la tendencia acompaña" + (
+                f"; vigila que no pierda {fmt_money(s1)}" if s1 is not None else "") + ". Si no la tienes, mejor esperar una corrección."
+        else:
+            inicio = "Que haya caído no es motivo suficiente para comprar. " if reciente == "bajista" else "No hay una señal clara de entrada. "
+            meta = fmt_money(ma50) + " (su media de 50 sesiones)" if ma50 and px < ma50 else ruptura
+            texto = inicio + "Mejor esperar " + (f"que recupere {meta} o " if meta else "") + f"{rebote}."
+            if sentimiento == "negativo":
+                texto += " También conviene que disminuya la presión de las noticias."
+        if dias is not None and 0 <= dias <= 7:
+            texto += " Los resultados están muy cerca y pueden cambiarlo todo: es más prudente esperar a que se publiquen."
+
+        fila = {"nombre": ticker, "decision": decision, "motivo": motivo, "hora": f"{ahora:%d/%m %H:%M}"}
+        st.caption(f"Con la información disponible al {ahora:%d/%m/%Y, %H:%M} (hora de Nueva York)."
+                   + ("" if definitiva else " Faltan las noticias: la conclusión puede cambiar cuando termine la IA."))
+        st.markdown(f"**{md(nombre)}** :{COLOR_DECISION[decision]}-badge[{decision}]")
+        st.markdown(md(f"**Motivo:** {motivo}\n\n**Qué hacer:** {texto}"))
+
+        # Comparativa de lo analizado en esta visita: no repite consultas a Tiingo
+        tabla = st.session_state.setdefault("conclusiones", {})
+        tabla.pop(ticker, None)
+        tabla[ticker] = fila
+        if len(tabla) > 1:
+            st.markdown("**Acciones analizadas en esta visita**")
+            st.markdown(md("| Acción | Conclusión | Motivo | Hora (ET) |\n|---|---|---|---|\n" + "\n".join(
+                f"| {f['nombre']} | :{COLOR_DECISION[f['decision']]}-badge[{f['decision']}] | {f['motivo']} | {f['hora']} |"
+                for f in reversed(tabla.values()))))
+        else:
+            st.caption("Analiza otra empresa y aquí verás una tabla para compararlas.")
+        with st.expander("¿Cómo se decide?"):
+            st.markdown(
+                "Son reglas fijas; la IA solo aporta si las noticias son positivas, neutrales o negativas.\n"
+                "- **Punto de partida:** la señal de soportes y resistencias.\n"
+                "- **Tendencia reciente:** precio frente a su media de 50 sesiones y cambio en 20 sesiones.\n"
+                "- **Más prudencia:** con noticias negativas o resultados en los próximos 7 días, la señal de compra se rebaja.\n"
+                "- **Los eventos económicos** aparecen como aviso, pero no cambian la decisión.")
+        st.caption("Conclusión automática y general, igual para todos: no conoce tu situación ni es una recomendación personalizada de inversión.")
+
+
 # ---------- Medias móviles ----------
 VENTANAS = [20, 50, 100, 200]
 COLORES = {"Precio": "#9aa0a6", "MA 20": "#f4b400", "MA 50": "#34a853", "MA 100": "#4285f4", "MA 200": "#ea4335"}
@@ -1324,6 +1448,7 @@ if analizar:
     c3.metric("Apertura hoy", fmt_money(apertura))
     c4.metric("Capitalización de mercado", fmt_cap(cap))
 
+    zona_noticias, resumen = st.container(), ""
     if not hist.empty:
         hist["date"] = pd.to_datetime(hist["date"]).dt.tz_localize(None)
         ultimo_anio = hist[hist["date"] >= hist["date"].max() - pd.Timedelta(days=365)]
@@ -1354,47 +1479,62 @@ if analizar:
             st.warning(f"No se pudieron calcular los niveles intradía: {describir_error(e)}.")
         st.divider()
         seccion_medias(hist, precio)
+        zona_noticias = st.container()
+        hueco_conclusion = st.empty()
+
+        def concluir(**extra):
+            try:
+                seccion_conclusion(hueco_conclusion, ticker, nombre, hist, precio, finnhub_key, **extra)
+            except Exception as e:
+                hueco_conclusion.warning(f"No se pudo calcular la conclusión: {describir_error(e)}.")
+
+        concluir()
         with hueco_eventos:
             try:
                 seccion_eventos(ticker, nombre, tiingo_key, openrouter_key, finnhub_key, modelo_ia, hist)
             except Exception as e:
                 st.warning(f"No se pudo calcular el efecto de los eventos: {describir_error(e)}.")
 
-    if cap is None:
-        st.caption("ℹ️ La capitalización de mercado requiere el plan de fundamentales de Tiingo.")
+    with zona_noticias:
+        if cap is None:
+            st.caption("ℹ️ La capitalización de mercado requiere el plan de fundamentales de Tiingo.")
 
-    st.divider()
-    st.subheader("🗞️ Información relevante de las últimas 24 horas")
-    with st.spinner("Buscando noticias..."):
-        noticias, fuente, diag, horas_usadas = noticias_24h(ticker, nombre, tiingo_key)
+        st.divider()
+        st.subheader("🗞️ Información relevante de las últimas 24 horas")
+        with st.spinner("Buscando noticias..."):
+            noticias, fuente, diag, horas_usadas = noticias_24h(ticker, nombre, tiingo_key)
 
-    if not noticias:
-        st.info("No se encontraron noticias recientes para esta acción.")
-        if diag:
-            with st.expander("Detalles de la búsqueda"):
-                st.write("\n".join(f"- {d}" for d in diag))
-                st.caption("Si todas las consultas dan error, Google News puede estar bloqueando el servidor de Streamlit.")
-    else:
-        if horas_usadas > 24:
-            st.caption("ℹ️ No hubo titulares en las últimas 24 horas; se muestran los de los últimos 7 días.")
-        resumen_ok = False
-        if openrouter_key:
-            try:
-                with st.spinner("Resumiendo con IA..."):
-                    st.markdown(resumen_noticias(openrouter_key, ticker, nombre, noticias, modelo_ia, horas_usadas))
-                resumen_ok = True
-            except ErrorIA as e:
-                st.error(f"No se pudo generar el resumen con IA: {e}")
-            except Exception as e:
-                st.error(f"No se pudo generar el resumen con IA: {describir_error(e)}.")
+        if not noticias:
+            st.info("No se encontraron noticias recientes para esta acción.")
+            if diag:
+                with st.expander("Detalles de la búsqueda"):
+                    st.write("\n".join(f"- {d}" for d in diag))
+                    st.caption("Si todas las consultas dan error, Google News puede estar bloqueando el servidor de Streamlit.")
         else:
-            st.info("Ingresa tu OpenRouter API Key para ver un resumen con IA. Abajo tienes los titulares.")
+            if horas_usadas > 24:
+                st.caption("ℹ️ No hubo titulares en las últimas 24 horas; se muestran los de los últimos 7 días.")
+            resumen_ok = False
+            if openrouter_key:
+                try:
+                    with st.spinner("Resumiendo con IA..."):
+                        resumen = resumen_noticias(openrouter_key, ticker, nombre, noticias, modelo_ia, horas_usadas)
+                        st.markdown(md(resumen))
+                    resumen_ok = True
+                except ErrorIA as e:
+                    st.error(f"No se pudo generar el resumen con IA: {e}")
+                except Exception as e:
+                    st.error(f"No se pudo generar el resumen con IA: {describir_error(e)}.")
+            else:
+                st.info("Ingresa tu OpenRouter API Key para ver un resumen con IA. Abajo tienes los titulares.")
 
-        ventana = "24 horas" if horas_usadas <= 24 else "7 días"
-        with st.expander(f"Titulares de los últimos {ventana} ({fuente})", expanded=not resumen_ok):
-            for n in noticias:
-                hora = n["publishedDate"][:16].replace("T", " ")
-                st.markdown(f"- [{n['title']}]({n['url']}) · {n.get('source', '')} · {hora} UTC")
+            ventana = "24 horas" if horas_usadas <= 24 else "7 días"
+            with st.expander(f"Titulares de los últimos {ventana} ({fuente})", expanded=not resumen_ok):
+                for n in noticias:
+                    hora = n["publishedDate"][:16].replace("T", " ")
+                    st.markdown(f"- [{n['title']}]({n['url']}) · {n.get('source', '')} · {hora} UTC")
+
+    if not hist.empty:
+        concluir(sentimiento=leer_sentimiento(resumen), definitiva=True)
 
     st.caption("Información con fines informativos; no constituye asesoría financiera.")
 else:
