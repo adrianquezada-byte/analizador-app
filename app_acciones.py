@@ -1070,6 +1070,100 @@ def seccion_niveles(hist: pd.DataFrame, precio) -> None:
     st.caption("Señales técnicas orientativas, no una recomendación personalizada de inversión. Los soportes y resistencias pueden fallar.")
 
 
+# ---------- Niveles intradía: escenario alcista y bajista ----------
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+def calcular_intradia(barras: pd.DataFrame, precio: float, atr: float, ventana: int = 3):
+    """Resistencia y soporte más cercanos según los giros de las dos últimas sesiones regulares (barras de 5 min)."""
+    if barras is None or barras.empty or not {"date", "high", "low"} <= set(barras.columns):
+        return None
+    b = barras.copy()
+    b["date"] = pd.to_datetime(b["date"], utc=True).dt.tz_convert(NY)
+    minutos = b["date"].dt.hour * 60 + b["date"].dt.minute
+    b = b[(b["date"].dt.dayofweek < 5) & (minutos >= 570) & (minutos < 960)].dropna(subset=["high", "low"]).sort_values("date")
+    if b.empty:
+        return None
+    n, altos, bajos = 2 * ventana + 1, [], []
+    sesiones = sorted(b["date"].dt.date.unique())[-2:]
+    for sesion in sesiones:
+        d = b[b["date"].dt.date == sesion]
+        altos += [d["high"].max(), *d["high"][d["high"] == d["high"].rolling(n, center=True).max()]]
+        bajos += [d["low"].min(), *d["low"][d["low"] == d["low"].rolling(n, center=True).min()]]
+    minimo = atr * 0.1  # más cerca que esto es ruido, no un nivel
+    resistencia = min((float(v) for v in altos if v - precio >= minimo), default=None)
+    soporte = max((float(v) for v in bajos if precio - v >= minimo), default=None)
+    # Con el precio casi en el extremo de las dos sesiones, ese extremo es el nivel que hay que superar o perder
+    if resistencia is None and max(altos) > precio:
+        resistencia = float(max(altos))
+    if soporte is None and min(bajos) < precio:
+        soporte = float(min(bajos))
+    return {"sesion": sesiones[-1], "resistencia": resistencia, "soporte": soporte}
+
+
+def cierre_mensual(cierres: pd.Series, desde: float, hoy: dt.date):
+    """Máximo de cierre mensual (últimos 12 meses) más cercano por encima de `desde`: (precio, nombre) o None."""
+    ultimos = cierres[cierres.index > cierres.index.max() - pd.DateOffset(months=12)]
+    maximos = ultimos.groupby([ultimos.index.year, ultimos.index.month]).max()
+    encima = [(float(v), anio, mes) for (anio, mes), v in maximos.items() if v > desde]
+    if not encima:
+        return None
+    valor, anio, mes = min(encima)
+    return valor, f"máximo de cierre de {MESES[mes - 1]}" + (f" de {anio}" if anio != hoy.year else "")
+
+
+def seccion_intradia(ticker: str, tiingo_key: str, hist: pd.DataFrame, precio) -> None:
+    st.subheader("⏱️ Niveles intradía: escenario alcista y bajista")
+    nv = calcular_niveles(hist, precio)
+    intra = calcular_intradia(barras_extendidas(ticker, tiingo_key), nv["precio"], nv["atr"]) if nv else None
+    if not intra:
+        st.info("No hay datos intradía suficientes para esta acción.")
+        return
+    px, margen = nv["precio"], nv["atr"] * 0.1
+    ahora = dt.datetime.now(NY)
+    abierto = sesion_mercado(ahora) == "regular" and intra["sesion"] == ahora.date()
+
+    # Si el precio ya salió del rango de las dos últimas sesiones, se usa el nivel diario más cercano
+    res, sop = intra["resistencia"], intra["soporte"]
+    nombre_r, nombre_s = "Resistencia intradía", "Soporte intradía inicial"
+    cierres, hoy = serie_cierres(hist).sort_index(), ahora.date()
+    if res is None:
+        mensual = cierre_mensual(cierres, px + margen, hoy)
+        opciones = [(x["precio"], "Resistencia diaria") for x in nv["resistencias"][:1]]
+        opciones += [(mensual[0], f"Resistencia: {mensual[1]}")] if mensual else []
+        if opciones:
+            res, nombre_r = min(opciones)
+    if sop is None and nv["soportes"]:
+        sop, nombre_s = nv["soportes"][0]["precio"], "Soporte diario"
+    superior = cierre_mensual(cierres, (res or px) + margen, hoy)
+    inferior = next((x["precio"] for x in nv["soportes"] if sop is not None and x["precio"] < sop - margen), None)
+
+    filas = [(f"Resistencia superior a vigilar ({superior[1]})", superior[0])] if superior else []
+    filas += [(nombre_r, res)] if res is not None else []
+    filas += [("Precio actual", px)]
+    filas += [(nombre_s, sop)] if sop is not None else []
+    filas += [("Soporte inferior a vigilar", inferior)] if inferior is not None else []
+    st.dataframe(pd.DataFrame([{"Nivel": n, "Precio": fmt_money(v), "Distancia": "—" if v == px else f"{(v / px - 1) * 100:+.2f}%"}
+                               for n, v in filas]), hide_index=True)
+
+    st.markdown(":green[**▲ Escenario alcista**]")
+    if res is None:
+        st.markdown("El precio está por encima de todos los niveles conocidos: no hay una resistencia cercana que superar.")
+    else:
+        st.markdown(md(f"Si supera **{fmt_money(res)}** con volumen y mantiene ese nivel, se abriría una posible entrada compradora. "
+                       + (f"La siguiente zona relevante sería el {superior[1]}, **{fmt_money(superior[0])}**." if superior
+                          else "Por encima no hay otro cierre mensual de referencia en los últimos 12 meses.")))
+    st.markdown(":red[**▼ Escenario bajista**]")
+    if sop is None:
+        st.markdown("El precio está por debajo de todos los niveles conocidos: mejor esperar a que se estabilice.")
+    else:
+        st.markdown(md(f"Si pierde **{fmt_money(sop)}** y no recupera ese nivel, convendría evitar compras hasta ver estabilización."
+                       + (f" El siguiente soporte estaría en **{fmt_money(inferior)}**." if inferior is not None else "")))
+    st.caption(("Niveles de la sesión en curso" if abierto else f"Mercado cerrado: niveles de la sesión del {intra['sesion']:%d/%m/%Y}")
+               + " y la anterior. Sirven para el muy corto plazo y cambian durante el día; la señal de la sección anterior usa el último año. "
+               "Datos del mercado IEX, que es solo una parte del volumen total. Orientativo, no es una recomendación personalizada.")
+
+
 # ---------- Medias móviles ----------
 VENTANAS = [20, 50, 100, 200]
 COLORES = {"Precio": "#9aa0a6", "MA 20": "#f4b400", "MA 50": "#34a853", "MA 100": "#4285f4", "MA 200": "#ea4335"}
@@ -1253,6 +1347,11 @@ if analizar:
             seccion_niveles(hist, precio)
         except Exception as e:
             st.warning(f"No se pudieron calcular los soportes y resistencias: {describir_error(e)}.")
+        st.divider()
+        try:
+            seccion_intradia(ticker, tiingo_key, hist, precio)
+        except Exception as e:
+            st.warning(f"No se pudieron calcular los niveles intradía: {describir_error(e)}.")
         st.divider()
         seccion_medias(hist, precio)
         with hueco_eventos:
