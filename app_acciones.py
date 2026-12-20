@@ -1,5 +1,7 @@
 import datetime as dt
+import json
 import re
+import time
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote_plus
@@ -208,28 +210,41 @@ class ErrorIA(Exception):
     """Error con un mensaje redactado por la app, seguro para mostrar."""
 
 
+LIMITE_IA = 60  # segundos como máximo por consulta
+
+
 def consultar_ia(api_key: str, prompt: str, modelo: str) -> str:
     def llamar(m: str):
-        return requests.post(
+        # `timeout` solo mide el silencio entre datos y OpenRouter envía espacios mientras el modelo
+        # trabaja, así que el tiempo total se controla leyendo la respuesta por partes.
+        fin = time.monotonic() + LIMITE_IA
+        with requests.post(
             OPENROUTER,
             headers={"Authorization": f"Bearer {api_key}"},
             json={"model": m, "messages": [{"role": "user", "content": prompt}]},
-            timeout=90,
-        )
+            timeout=(10, 30),
+            stream=True,
+        ) as r:
+            partes = []
+            for parte in r.iter_content(chunk_size=None):
+                partes.append(parte)
+                if time.monotonic() > fin:
+                    raise ErrorIA("El modelo tardó demasiado en responder; prueba más tarde o cambia de modelo.")
+            return r.status_code, b"".join(partes), r
 
-    r = llamar(modelo)
+    codigo, cuerpo, r = llamar(modelo)
     usado_gratis = False
     # Sin crédito (402): reintenta automáticamente con un modelo gratuito
-    if r.status_code == 402 and modelo != MODELO_GRATIS and not modelo.endswith(":free"):
-        r = llamar(MODELO_GRATIS)
+    if codigo == 402 and modelo != MODELO_GRATIS and not modelo.endswith(":free"):
+        codigo, cuerpo, r = llamar(MODELO_GRATIS)
         usado_gratis = True
-    if r.status_code == 402:
+    if codigo == 402:
         raise ErrorIA(
             "OpenRouter respondió 402 (pago requerido). Agrega saldo en openrouter.ai/settings/credits "
             f"o usa el modelo gratuito «{MODELO_GRATIS}» en la barra lateral."
         )
     r.raise_for_status()
-    texto = (r.json()["choices"][0]["message"].get("content") or "").strip()
+    texto = (json.loads(cuerpo)["choices"][0]["message"].get("content") or "").strip()
     if not texto:
         raise ErrorIA("El modelo no devolvió texto; prueba de nuevo o cambia de modelo.")
     if usado_gratis:
@@ -767,13 +782,7 @@ def pantalla_inicial(openrouter_key: str, finnhub_key: str, modelo: str) -> None
     st.markdown(f"**🏦 Próxima decisión de la Fed:** {texto_fed(hoy)}")
 
     st.markdown("#### 🤖 Qué se espera")
-    if eventos or noticias:
-        mostrar_analisis_ia(openrouter_key, contexto_semana(hoy, eventos or [], noticias) + (
-            "\n\nExplica a un inversionista principiante qué puede mover la bolsa de EE. UU. esta semana:\n"
-            "1. De 3 a 5 viñetas con lo más importante (Fed, datos económicos, Trump, resultados), con su fecha si la hay y "
-            "qué podría pasar con las acciones en general si sale mejor o peor de lo esperado.\n"
-            "2. Una viñeta sobre qué se espera de los tipos de interés y qué sectores serían más sensibles.\n"
-            "3. Una línea final con el tono general: favorable, neutral o de cautela.\n" + REGLAS_IA), modelo, "Analizando la semana con IA...")
+    hueco_ia = st.container()  # se rellena al final: la IA tarda y así no frena el resto
 
     st.markdown("#### 📌 Eventos clave")
     if eventos is None:
@@ -816,6 +825,15 @@ def pantalla_inicial(openrouter_key: str, finnhub_key: str, modelo: str) -> None
                 st.markdown(md(f"- [{n['title']}]({n['url']}) · {n['source']} · {n['publishedDate'][:10]}"))
     st.caption("Fuentes: Forex Factory, Reserva Federal, Finnhub y Google News. Los escenarios son orientativos; "
                "no constituyen asesoría financiera.")
+
+    with hueco_ia:
+        if eventos or noticias:
+            mostrar_analisis_ia(openrouter_key, contexto_semana(hoy, eventos or [], noticias) + (
+                "\n\nExplica a un inversionista principiante qué puede mover la bolsa de EE. UU. esta semana:\n"
+                "1. De 3 a 5 viñetas con lo más importante (Fed, datos económicos, Trump, resultados), con su fecha si la hay y "
+                "qué podría pasar con las acciones en general si sale mejor o peor de lo esperado.\n"
+                "2. Una viñeta sobre qué se espera de los tipos de interés y qué sectores serían más sensibles.\n"
+                "3. Una línea final con el tono general: favorable, neutral o de cautela.\n" + REGLAS_IA), modelo, "Analizando la semana con IA...")
 
 
 def seccion_eventos(ticker, nombre, tiingo_key, openrouter_key, finnhub_key, modelo, hist):
