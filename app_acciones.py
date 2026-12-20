@@ -14,7 +14,8 @@ st.set_page_config(page_title="Analizador de Acciones con IA", page_icon="📈",
 
 TIINGO = "https://api.tiingo.com"
 OPENROUTER = "https://openrouter.ai/api/v1/chat/completions"
-MODELO_IA = "openai/gpt-4o-mini"  # puedes cambiarlo por cualquier modelo de OpenRouter
+# Modelos permitidos en el desplegable. Lista cerrada: el consumo lo paga el dueño de la clave de OpenRouter.
+MODELOS_IA = ["openai/gpt-4o-mini", "openrouter/free"]
 
 # Empresas disponibles en el desplegable (nombre -> ticker). Tiingo usa guion para clases de acciones (BRK-B).
 EMPRESAS = {
@@ -40,6 +41,27 @@ def secret(nombre: str) -> str:
         return st.secrets.get(nombre, "")
     except Exception:
         return ""
+
+
+def pedir_clave(etiqueta: str, nombre_secret: str, ayuda: str | None = None) -> str:
+    """Usa la clave de Secrets sin enviarla nunca al navegador; si no existe, la pide al visitante.
+    No pases un secreto como `value` de un widget: type="password" lo oculta, pero sigue llegando al navegador."""
+    clave = secret(nombre_secret)
+    if clave:
+        st.caption(f"✅ {etiqueta}: configurada")
+        return clave
+    return st.text_input(etiqueta, type="password", help=ayuda).strip()
+
+
+def describir_error(e: Exception) -> str:
+    """Descripción apta para mostrar: el texto original de `requests` puede incluir la URL con la clave."""
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        return f"el servicio respondió con error {e.response.status_code}"
+    if isinstance(e, requests.Timeout):
+        return "el servicio tardó demasiado en responder"
+    if isinstance(e, requests.ConnectionError):
+        return "no se pudo conectar con el servicio"
+    return f"error inesperado ({type(e).__name__})"
 
 
 def tiingo_get(path: str, token: str, params: dict | None = None):
@@ -156,7 +178,7 @@ def noticias_google(ticker: str, nombre: str, horas: int = 24):
                     vistos.add(n["title"].lower())
                     noticias.append(n)
         except Exception as e:
-            diag.append(f"«{q}»: error ({type(e).__name__}: {e})")
+            diag.append(f"«{q}»: error ({describir_error(e)})")
         if len(noticias) >= 15:
             break
     noticias.sort(key=lambda n: n["publishedDate"], reverse=True)
@@ -180,6 +202,10 @@ def noticias_24h(ticker: str, nombre: str, token: str):
 MODELO_GRATIS = "openrouter/free"  # enruta a un modelo gratuito disponible (no requiere crédito)
 
 
+class ErrorIA(Exception):
+    """Error con un mensaje redactado por la app, seguro para mostrar."""
+
+
 def consultar_ia(api_key: str, prompt: str, modelo: str) -> str:
     def llamar(m: str):
         return requests.post(
@@ -196,14 +222,14 @@ def consultar_ia(api_key: str, prompt: str, modelo: str) -> str:
         r = llamar(MODELO_GRATIS)
         usado_gratis = True
     if r.status_code == 402:
-        raise RuntimeError(
+        raise ErrorIA(
             "OpenRouter respondió 402 (pago requerido). Agrega saldo en openrouter.ai/settings/credits "
             f"o usa el modelo gratuito «{MODELO_GRATIS}» en la barra lateral."
         )
     r.raise_for_status()
     texto = (r.json()["choices"][0]["message"].get("content") or "").strip()
     if not texto:
-        raise RuntimeError("El modelo no devolvió texto; prueba de nuevo o cambia de modelo.")
+        raise ErrorIA("El modelo no devolvió texto; prueba de nuevo o cambia de modelo.")
     if usado_gratis:
         texto += "\n\n_ℹ️ Resumen generado con un modelo gratuito porque tu cuenta de OpenRouter no tiene crédito._"
     return texto
@@ -473,7 +499,7 @@ def seccion_apertura(ticker, tiingo_key, finnhub_key, hist, px):
             prox, ult = resumir_resultados(calendario_resultados(ticker, finnhub_key), hoy)
             resultados_ok = True
         except Exception as e:
-            st.warning(f"No se pudo consultar el calendario de resultados: {e}")
+            st.warning(f"No se pudo consultar el calendario de resultados: {describir_error(e)}.")
     if resultados_ok:
         if prox:
             est = f" · EPS estimado: ${prox['epsEstimate']:.2f}" if prox.get("epsEstimate") is not None else ""
@@ -629,17 +655,17 @@ st.title("📈 Analizador de Acciones con IA")
 
 with st.sidebar:
     st.header("Configuración")
-    tiingo_key = st.text_input("Tiingo API Key", type="password", value=secret("TIINGO_API_KEY"))
-    openrouter_key = st.text_input("OpenRouter API Key", type="password", value=secret("OPENROUTER_API_KEY"))
-    finnhub_key = st.text_input(
-        "Finnhub API Key (opcional)", type="password", value=secret("FINNHUB_API_KEY"),
-        help="Gratuita en finnhub.io/register. Se usa para el calendario de resultados.",
+    tiingo_key = pedir_clave("Tiingo API Key", "TIINGO_API_KEY")
+    openrouter_key = pedir_clave("OpenRouter API Key", "OPENROUTER_API_KEY")
+    finnhub_key = pedir_clave(
+        "Finnhub API Key (opcional)", "FINNHUB_API_KEY",
+        ayuda="Gratuita en finnhub.io/register. Se usa para el calendario de resultados.",
     )
-    modelo_ia = st.text_input(
+    modelo_ia = st.selectbox(
         "Modelo de IA (OpenRouter)",
-        value=MODELO_IA,
-        help="Sin crédito en OpenRouter, usa openrouter/free (elige un modelo gratuito disponible). Si el modelo elegido da error 402, la app reintenta con ese automáticamente.",
-    ).strip()
+        MODELOS_IA,
+        help="openrouter/free elige un modelo gratuito disponible. Si el modelo elegido da error 402 (sin crédito), la app reintenta con ese automáticamente.",
+    )
     opcion = st.selectbox("Empresa", list(EMPRESAS) + [OTRO])
     if opcion == OTRO:
         ticker = st.text_input("Ticker personalizado", value="AAPL").strip().upper()
@@ -666,7 +692,7 @@ if analizar:
         st.error(f"Tiingo respondió con error {codigo}. Revisa el ticker y tu API key.")
         st.stop()
     except Exception as e:
-        st.error(f"No se pudieron obtener los datos: {e}")
+        st.error(f"No se pudieron obtener los datos: {describir_error(e)}.")
         st.stop()
 
     if not px:
@@ -708,7 +734,7 @@ if analizar:
         try:
             seccion_apertura(ticker, tiingo_key, finnhub_key, hist, px)
         except Exception as e:
-            st.warning(f"No se pudo calcular la sección de apertura: {e}")
+            st.warning(f"No se pudo calcular la sección de apertura: {describir_error(e)}.")
         st.divider()
         seccion_medias(hist, precio)
 
@@ -735,8 +761,10 @@ if analizar:
                 with st.spinner("Resumiendo con IA..."):
                     st.markdown(resumen_noticias(openrouter_key, ticker, nombre, noticias, modelo_ia, horas_usadas))
                 resumen_ok = True
-            except Exception as e:
+            except ErrorIA as e:
                 st.error(f"No se pudo generar el resumen con IA: {e}")
+            except Exception as e:
+                st.error(f"No se pudo generar el resumen con IA: {describir_error(e)}.")
         else:
             st.info("Ingresa tu OpenRouter API Key para ver un resumen con IA. Abajo tienes los titulares.")
 
